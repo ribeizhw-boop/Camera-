@@ -1,0 +1,419 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Criar projeto
+        run: |
+          mkdir -p iCamera
+          cd iCamera
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ICAMERA_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.icamera.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.icamera.app"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+          }
+
+          dependencies {
+              val camerax = "1.4.1"
+              implementation("androidx.camera:camera-core:$camerax")
+              implementation("androidx.camera:camera-camera2:$camerax")
+              implementation("androidx.camera:camera-lifecycle:$camerax")
+              implementation("androidx.camera:camera-video:$camerax")
+              implementation("androidx.camera:camera-view:$camerax")
+
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.exifinterface:exifinterface:1.3.7")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+
+              val bom = platform("androidx.compose:compose-bom:2024.09.03")
+              implementation(bom)
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-extended")
+          }
+          ICAMERA_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ICAMERA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission
+                  android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
+
+              <uses-feature android:name="android.hardware.camera.any" android:required="true" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.ICamera">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          ICAMERA_EOF
+          mkdir -p app/src/main/java/com/icamera/app
+          cat > app/src/main/java/com/icamera/app/CameraController.kt <<'ICAMERA_EOF'
+          package com.icamera.app
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Matrix
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.MediaStore
+          import androidx.camera.core.*
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.video.*
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import androidx.exifinterface.media.ExifInterface
+          import androidx.lifecycle.LifecycleOwner
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.util.concurrent.Executors
+
+          enum class Mode { PHOTO, VIDEO }
+
+          class CameraController(private val ctx: Context) {
+
+              private val main = ContextCompat.getMainExecutor(ctx)
+              private val io = Executors.newSingleThreadExecutor()
+              private val analysisExec = Executors.newSingleThreadExecutor()
+
+              private var provider: ProcessCameraProvider? = null
+              var camera: Camera? = null; private set
+              private var imageCapture: ImageCapture? = null
+              private var videoCapture: VideoCapture<Recorder>? = null
+              private var recording: Recording? = null
+              private val ring = LiveRing()
+
+              var lens: Int = CameraSelector.LENS_FACING_BACK
+              var flashMode: Int = ImageCapture.FLASH_MODE_OFF
+              var liveEnabled = true
+              var filter: CamFilter = CamFilter.NONE
+
+              fun bind(owner: LifecycleOwner, view: PreviewView, mode: Mode, onReady: () -> Unit = {}) {
+                  val future = ProcessCameraProvider.getInstance(ctx)
+                  future.addListener({
+                      val p = future.get()
+                      provider = p
+                      p.unbindAll()
+                      ring.clear()
+
+                      val selector = CameraSelector.Builder().requireLensFacing(lens).build()
+
+                      val preview = Preview.Builder()
+                          .setPreviewStabilizationEnabled(true)
+                          .build().also { it.setSurfaceProvider(view.surfaceProvider) }
+
+                      val useCases = mutableListOf<UseCase>(preview)
+
+                      if (mode == Mode.PHOTO) {
+                          imageCapture = ImageCapture.Builder()
+                              .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                              .setJpegQuality(100)
+                              .setFlashMode(flashMode)
+                              .build()
+                          useCases += imageCapture!!
+                          if (liveEnabled) {
+                              val analysis = ImageAnalysis.Builder()
+                                  .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                  .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                                  .setResolutionSelector(
+                                      androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                                          .setResolutionStrategy(
+                                              androidx.camera.core.resolutionselector.ResolutionStrategy(
+                                                  android.util.Size(1280, 720),
+                                                  androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                              )
+                                          ).build()
+                                  )
+                                  .build()
+                              analysis.setAnalyzer(analysisExec) { img -> ring.onImage(img); img.close() }
+                              useCases += analysis
+                          }
+                      } else {
+                          val recorder = Recorder.Builder()
+                              .setQualitySelector(
+                                  QualitySelector.fromOrderedList(
+                                      listOf(Quality.UHD, Quality.FHD, Quality.HD),
+                                      FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                                  )
+                              )
+                              .build()
+                          videoCapture = VideoCapture.Builder(recorder)
+                              .setVideoStabilizationEnabled(true)
+                              .build()
+                          useCases += videoCapture!!
+                      }
+
+                      camera = p.bindToLifecycle(owner, selector, *useCases.toTypedArray())
+                      onReady()
+                  }, main)
+              }
+
+              fun setZoom(ratio: Float) { camera?.cameraControl?.setZoomRatio(ratio) }
+              fun minZoom() = camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f
+              fun maxZoom() = camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
+              fun currentZoom() = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 1f
+              fun hasFlash() = camera?.cameraInfo?.hasFlashUnit() == true
+
+              fun setFlash(mode: Int) { flashMode = mode; imageCapture?.flashMode = mode }
+              fun torch(on: Boolean) { camera?.cameraControl?.enableTorch(on) }
+
+              fun focus(view: PreviewView, x: Float, y: Float) {
+                  val pt = view.meteringPointFactory.createPoint(x, y)
+                  camera?.cameraControl?.startFocusAndMetering(
+                      FocusMeteringAction.Builder(pt).build()
+                  )
+              }
+
+              // ---------------------------------------------------------------- FOTO / LIVE
+
+              fun takePhoto(isLive: Boolean, onSaved: (Uri?) -> Unit, onLiveStart: () -> Unit = {}) {
+                  val ic = imageCapture ?: return onSaved(null)
+                  val tmp = File(ctx.cacheDir, "cap_${System.currentTimeMillis()}.jpg")
+                  val meta = ImageCapture.Metadata().apply { isReversedHorizontal = lens == CameraSelector.LENS_FACING_FRONT }
+                  val opts = ImageCapture.OutputFileOptions.Builder(tmp).setMetadata(meta).build()
+
+                  val liveFrames = java.util.concurrent.atomic.AtomicReference<List<Frame>?>(null)
+                  val gotPhoto = java.util.concurrent.atomic.AtomicBoolean(false)
+                  val lock = Any()
+                  var jpegBytes: ByteArray? = null
+
+                  fun tryFinish() {
+                      synchronized(lock) {
+                          val jb = jpegBytes ?: return
+                          val frames = if (isLive) (liveFrames.get() ?: return) else null
+                          io.execute {
+                              val uri = if (isLive && frames != null) saveLive(jb, frames) else saveJpeg(jb)
+                              main.execute { onSaved(uri) }
+                          }
+                          jpegBytes = null
+                      }
+                  }
+
+                  if (isLive) {
+                      onLiveStart()
+                      ring.trigger { frames -> liveFrames.set(frames); tryFinish() }
+                  }
+
+                  ic.takePicture(opts, io, object : ImageCapture.OnImageSavedCallback {
+                      override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                          val processed = applyFilterIfNeeded(tmp)
+                          tmp.delete()
+                          synchronized(lock) { jpegBytes = processed }
+                          tryFinish()
+                      }
+                      override fun onError(e: ImageCaptureException) { main.execute { onSaved(null) } }
+                  })
+              }
+
+              private fun applyFilterIfNeeded(f: File): ByteArray {
+                  if (filter == CamFilter.NONE) return f.readBytes()
+                  val exif = ExifInterface(f.absolutePath)
+                  val rot = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) {
+                      ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                      ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                      ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                      else -> 0f
+                  }
+                  val src = BitmapFactory.decodeFile(f.absolutePath)
+                  val rotated = if (rot != 0f) Bitmap.createBitmap(src, 0, 0, src.width, src.height, Matrix().apply { postRotate(rot) }, true) else src
+                  val out = filter.apply(rotated)
+                  val bos = ByteArrayOutputStream()
+                  out.compress(Bitmap.CompressFormat.JPEG, 100, bos)
+                  return bos.toByteArray()
+              }
+
+              private fun saveLive(jpeg: ByteArray, frames: List<Frame>): Uri? {
+                  val mp4 = File(ctx.cacheDir, "live_${System.currentTimeMillis()}.mp4")
+                  val ok = LiveEncoder.encode(frames, mp4)
+                  if (!ok) { mp4.delete(); return saveJpeg(jpeg) }
+                  val motion = MotionPhoto.build(jpeg, mp4.readBytes(), 1_500_000L)
+                  mp4.delete()
+                  return saveJpeg(motion, prefix = "MVIMG_")
+              }
+
+              private fun saveJpeg(bytes: ByteArray, prefix: String = "IMG_"): Uri? {
+                  val name = prefix + System.currentTimeMillis() + ".jpg"
+                  val cv = ContentValues().apply {
+                      put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                      put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/iCamera")
+                          put(MediaStore.Images.Media.IS_PENDING, 1)
+                      }
+                  }
+                  val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
+                  ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      cv.clear(); cv.put(MediaStore.Images.Media.IS_PENDING, 0)
+                      ctx.contentResolver.update(uri, cv, null, null)
+                  }
+                  return uri
+              }
+
+              // ---------------------------------------------------------------- VÍDEO
+
+              val isRecording get() = recording != null
+
+              @android.annotation.SuppressLint("MissingPermission")
+              fun startVideo(onFinish: (Uri?) -> Unit) {
+                  val vc = videoCapture ?: return
+                  val name = "VID_" + System.currentTimeMillis()
+                  val cv = ContentValues().apply {
+                      put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                      put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                      if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/iCamera")
+                  }
+                  val out = MediaStoreOutputOptions.Builder(ctx.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                      .setContentValues(cv).build()
+                  recording = vc.output.prepareRecording(ctx, out)
+                      .withAudioEnabled()
+                      .start(main) { ev ->
+                          if (ev is VideoRecordEvent.Finalize) {
+                              recording = null
+                              onFinish(if (ev.hasError()) null else ev.outputResults.outputUri)
+                          }
+                      }
+              }
+
+              fun stopVideo() { recording?.stop() }
+
+              fun release() { recording?.stop(); provider?.unbindAll(); io.shutdown(); analysisExec.shutdown() }
+          }
+          ICAMERA_EOF
+          mkdir -p app/src/main/java/com/icamera/app
+          cat > app/src/main/java/com/icamera/app/Filters.kt <<'ICAMERA_EOF'
+          package com.icamera.app
+
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.ColorMatrix
+          import android.graphics.ColorMatrixColorFilter
+          import android.graphics.Paint
+
+          /** Filtros estilo "Estilos fotográficos / Filtros" do iPhone, via ColorMatrix. */
+          enum class CamFilter(val label: String) {
+              NONE("Padrão"),
+              VIVID("Vívido"),
+              VIVID_WARM("Vívido quente"),
+              VIVID_COOL("Vívido frio"),
+              DRAMATIC("Dramático"),
+              MONO("Mono"),
+              SILVERTONE("Prateado"),
+              NOIR("Noir");
+
+              fun matrix(): ColorMatrix? = when (this) {
+                  NONE -> null
+                  VIVID -> ColorMatrix().apply { setSaturation(1.45f); postConcat(contrast(1.08f)) }
+                  VIVID_WARM -> ColorMatrix().apply {
+                      setSaturation(1.35f)
+                      postConcat(ColorMatrix(floatArrayOf(
+                          1.08f, 0f, 0f, 0f, 6f,
+                          0f, 1.0f, 0f, 0f, 0f,
+                          0f, 0f, 0.90f, 0f, -6f,
+                          0f, 0f, 0f, 1f, 0f)))
+                  }
+                  VIVID_COOL -> ColorMatrix().apply {
+                      setSaturation(1.35f)
+                      postConcat(ColorMatrix(floatArrayOf(
+                          0.92f, 0f, 0f, 0f, -4f,
+                          0f, 1.0f, 0f, 0f, 0f,
+                          0f, 0f, 1.10f, 0f, 8f,
+                          0f, 0f, 0f, 1f, 0f)))
+                  }
+                  DRAMATIC -> ColorMatrix().apply { setSaturation(0.75f); postConcat(contrast(1.35f)) }
+                  MONO -> ColorMatrix().apply { setSaturation(0f) }
+                  SILVERTONE -> ColorMatrix().apply { setSaturation(0f); postConcat(contrast(0.9f)); postConcat(brightness(14f)) }
+                  NOIR -> ColorMatrix().apply { setSaturation(0f); postConcat(contrast(1.55f)); postConcat(brightness(-10f)) }
+              }
+
+              private fun contrast(c: Float): ColorMatrix {
+                  val t = (1f - c) / 2f * 255f
+                  return ColorMatrix(floatArrayOf(
+                      c, 0f, 0f, 0f, t,
+                      0f, c, 0f, 0f, t,
+                      0f, 0f, c, 0f, t,
+                      0f, 0f, 0f, 1f, 0f))
+              }
+
+              private fun brightness(b: Float) = ColorMatrix(floatArrayOf(
+                  1f, 0f, 0f, 0f, b,
+                  0f, 1f, 0f, 0f, b,
+                  0f, 0f, 1f, 0f, b,
+                  0f, 0f, 0f, 1f, 0f))
+
+              fun paint(): Paint? = matrix()?.let { Paint().apply { colorFilter = ColorMatrixColorFilter(it) } }
+
+              fun apply(src: Bitmap): Bitmap {
+                  val p = paint() ?: return src
+                  val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                  Canvas(out).drawBitmap(src, 0f, 0f, p)
+                  return out
+              }
+          }
+          ICAMERA_EOF
+          mkdir -p app/src/main/java/com/icamera/app
+          cat > app/src/main/java/com/icamera/app/LivePhoto.kt <<'ICAMERA_EOF'
+          package com.icamera.app
+
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import androidx.camera.core.ImageProxy
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.util.concurrent.ConcurrentLinkedDeque
+
+          /** Um quadro I420 (Y, U, V separados) com carimbo de tempo em microssegundos. */
+          class Frame(val w: Int, val h: Int, val rotation: Int, val tsUs: Long,
+                      val y: ByteArray, val u: ByteArray, val v: ByteArray)
+
+          /**
+           * Buffer circular de quadros: guarda ~1,5 s ANTE
